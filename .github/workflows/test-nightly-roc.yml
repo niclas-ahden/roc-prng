@@ -1,4 +1,4 @@
-name: Test latest release on latest nightly Roc
+name: Test latest release on latest Roc
 
 # Every morning, test the latest published roc-prng bundle, by its real URL,
 # on the newest Roc nightly. Green moves the recommendation forward in that
@@ -24,18 +24,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Resolved once, so every leg runs the exact same nightly against the exact
-  # same release.
   resolve:
-    uses: niclas-ahden/roc-workflows/.github/workflows/resolve-versions.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/resolve-versions.yml@v5
+    secrets:
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
     with:
       release: true
 
   # The versions go in the job name, because `run-name` cannot see `needs`.
   test:
     needs: resolve
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.nightly }}
       label: roc-prng ${{ needs.resolve.outputs.release }} on ${{ needs.resolve.outputs.nightly }}
       ref: ${{ needs.resolve.outputs.release }}
@@ -43,33 +44,48 @@ jobs:
 
   advisory:
     needs: resolve
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.nightly }}
       label: Advisory ${{ needs.resolve.outputs.release }} on ${{ needs.resolve.outputs.nightly }}
       opts: '["dev", "size", "interpreter"]'
       ref: ${{ needs.resolve.outputs.release }}
       bundle-url: ${{ needs.resolve.outputs.bundle }}
 
-  # Green on every leg: recommend this nightly in the tested release's notes.
+  roc-release:
+    needs: resolve
+    if: needs.resolve.outputs.roc_release != ''
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
+    with:
+      mac: ${{ needs.resolve.outputs.mac }}
+      roc: ${{ needs.resolve.outputs.roc_release }}
+      label: roc-prng ${{ needs.resolve.outputs.release }} on Roc ${{ needs.resolve.outputs.roc_release }}
+      ref: ${{ needs.resolve.outputs.release }}
+      bundle-url: ${{ needs.resolve.outputs.bundle }}
+
+  # Names whichever of the two went green, and keeps yesterday's claim for
+  # one that went red. Redeploys the docs when the line changes, for the
+  # README's Roc badge.
   recommend:
-    needs: [resolve, test]
+    needs: [resolve, test, roc-release]
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.roc-release.result == 'success') }}
     permissions:
       contents: write
-    uses: niclas-ahden/roc-workflows/.github/workflows/name-nightly.yml@v3
+      actions: write
+    uses: niclas-ahden/roc-workflows/.github/workflows/name-roc.yml@v5
     with:
       release: ${{ needs.resolve.outputs.release }}
-      nightly: ${{ needs.resolve.outputs.nightly }}
+      roc-release: ${{ needs.roc-release.result == 'success' && needs.resolve.outputs.roc_release || '' }}
+      nightly: ${{ needs.test.result == 'success' && needs.resolve.outputs.nightly || '' }}
+      docs-workflow: deploy-docs.yml
 
   name-commit-range:
     name: Name the commit range
     needs: [resolve, test]
-    # Only for a red suite. A failed `resolve` would leave every version below
-    # empty.
     if: needs.test.result == 'failure'
     runs-on: ubuntu-24.04
     steps:
-      - name: Name the commit range
-        run: |
+      - run: |
           echo "::error::roc-prng ${{ needs.resolve.outputs.release }} fails on roc ${{ needs.resolve.outputs.nightly }}"
           echo "  https://github.com/roc-lang/roc/compare/${{ needs.resolve.outputs.prev_sha }}...${{ needs.resolve.outputs.sha }}"

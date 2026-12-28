@@ -10,11 +10,12 @@ name: Release
 # 2. `draft` bundles the package and its docs with that same flake compiler
 #    and creates a DRAFT release with starter notes. A human presses Publish.
 # 3. Everything else is the advisory board: the suite on every operating
-#    system, on each nightly worth asking about (the newest one and the one
-#    the previous release recommends, duplicates dropped), from this checkout
+#    system, on the newest Roc release and each nightly worth asking about
+#    (the newest one and the one the previous release recommends, duplicates
+#    dropped), from this checkout
 #    at speed, from this checkout on the other backends, and from the drafted
 #    bundle the way a consumer will.
-# 4. `claim` writes the newest nightly that passed speed from both the
+# 4. `claim` writes the Roc release and the newest nightly that passed speed from both the
 #    checkout and the bundle into the notes' "Compatible with:" line,
 #    preferring latest. When none passed, the notes say nothing is verified
 #    yet, and the daily workflow fills the line in on the first green morning.
@@ -41,30 +42,43 @@ concurrency:
 jobs:
   # The release gate, under the same compiler that builds the bundle.
   gate:
-    uses: niclas-ahden/roc-workflows/.github/workflows/test.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/test.yml@v5
 
   resolve:
-    uses: niclas-ahden/roc-workflows/.github/workflows/resolve-versions.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/resolve-versions.yml@v5
+    secrets:
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
   draft:
     needs: gate
     permissions:
       contents: write
-    uses: niclas-ahden/roc-workflows/.github/workflows/draft-release.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/draft-release.yml@v5
 
   # The advisory board. The speed legs feed `claim`, the opts legs are
-  # information only, and a leg whose nightly resolves empty is skipped.
+  # information only, and a leg whose Roc resolves empty is skipped.
+  roc-release:
+    needs: resolve
+    if: needs.resolve.outputs.roc_release != ''
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
+    with:
+      mac: ${{ needs.resolve.outputs.mac }}
+      roc: ${{ needs.resolve.outputs.roc_release }}
+      label: Roc release
+
   latest:
     needs: resolve
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.nightly }}
       label: Latest nightly
 
   latest-opts:
     needs: resolve
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.nightly }}
       label: Latest nightly
       opts: '["dev", "size", "interpreter"]'
@@ -72,16 +86,18 @@ jobs:
   recommended:
     needs: resolve
     if: needs.resolve.outputs.recommended != ''
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.recommended }}
       label: Recommended nightly
 
   recommended-opts:
     needs: resolve
     if: needs.resolve.outputs.recommended != ''
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.recommended }}
       label: Recommended nightly
       opts: '["dev", "size", "interpreter"]'
@@ -89,10 +105,21 @@ jobs:
   # The consumer's path. roc downloads, hash checks and unbundles the drafted
   # bundle, then the suite runs against it. It catches packaging bugs, and it
   # is the half of the compatibility claim that tests what people install.
+  bundle-roc-release:
+    needs: [draft, resolve]
+    if: needs.resolve.outputs.roc_release != ''
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
+    with:
+      mac: ${{ needs.resolve.outputs.mac }}
+      roc: ${{ needs.resolve.outputs.roc_release }}
+      label: Drafted bundle, Roc release
+      bundle-artifact: ${{ needs.draft.outputs.artifact }}
+
   bundle-latest:
     needs: [draft, resolve]
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.nightly }}
       label: Drafted bundle, latest nightly
       bundle-artifact: ${{ needs.draft.outputs.artifact }}
@@ -100,49 +127,57 @@ jobs:
   bundle-recommended:
     needs: [draft, resolve]
     if: needs.resolve.outputs.recommended != ''
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.resolve.outputs.mac }}
       roc: ${{ needs.resolve.outputs.recommended }}
       label: Drafted bundle, recommended nightly
       bundle-artifact: ${{ needs.draft.outputs.artifact }}
 
-  # The newest nightly whose speed legs went green from both angles,
-  # preferring latest. A duplicate nightly was resolved to empty, so its
-  # verdict lives in the leg above it.
+  # The Roc release, and the newest nightly, whose speed legs went green from
+  # both angles, preferring the latest nightly. A duplicate nightly was
+  # resolved to empty, so its verdict lives in the leg above it.
   choose:
-    name: Choose the nightly to claim
-    needs: [resolve, latest, recommended, bundle-latest, bundle-recommended]
+    name: Choose the Roc to claim
+    needs: [resolve, roc-release, latest, recommended, bundle-roc-release, bundle-latest, bundle-recommended]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     outputs:
+      roc_release: ${{ steps.pick.outputs.roc_release }}
       nightly: ${{ steps.pick.outputs.nightly }}
     steps:
       - id: pick
         env:
+          ROC_RELEASE: ${{ needs.resolve.outputs.roc_release }}
           LATEST: ${{ needs.resolve.outputs.nightly }}
           RECOMMENDED: ${{ needs.resolve.outputs.recommended }}
+          ROC_RELEASE_OK: ${{ needs.roc-release.result == 'success' && needs.bundle-roc-release.result == 'success' }}
           LATEST_OK: ${{ needs.latest.result == 'success' && needs.bundle-latest.result == 'success' }}
           RECOMMENDED_OK: ${{ needs.recommended.result == 'success' && needs.bundle-recommended.result == 'success' }}
         run: |
+          roc_release=
+          [ "$ROC_RELEASE_OK" != true ] || roc_release=$ROC_RELEASE
           nightly=
           if [ "$LATEST_OK" = true ]; then
             nightly=$LATEST
           elif [ "$RECOMMENDED_OK" = true ]; then
             nightly=$RECOMMENDED
           fi
+          echo "roc_release=$roc_release" >> "$GITHUB_OUTPUT"
           echo "nightly=$nightly" >> "$GITHUB_OUTPUT"
-          if [ -n "$nightly" ]; then
-            echo "claiming $nightly"
+          if [ -n "$roc_release$nightly" ]; then
+            echo "claiming ${roc_release:+Roc $roc_release }$nightly"
           else
-            echo "::warning::no nightly passed speed from both the checkout and the bundle, so the notes will claim nothing"
+            echo "::warning::no Roc passed speed from both the checkout and the bundle, so the notes will claim nothing"
           fi
 
   claim:
     needs: [draft, choose]
-    if: ${{ !cancelled() && needs.draft.result == 'success' && needs.choose.outputs.nightly != '' }}
+    if: ${{ !cancelled() && needs.draft.result == 'success' && (needs.choose.outputs.roc_release != '' || needs.choose.outputs.nightly != '') }}
     permissions:
       contents: write
-    uses: niclas-ahden/roc-workflows/.github/workflows/name-nightly.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/name-roc.yml@v5
     with:
       release: ${{ github.ref_name }}
+      roc-release: ${{ needs.choose.outputs.roc_release }}
       nightly: ${{ needs.choose.outputs.nightly }}
